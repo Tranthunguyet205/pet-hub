@@ -13,6 +13,8 @@ import {
 import { AuthService } from './auth.service';
 import { LoginDto } from './dto/login.dto';
 import { RefreshTokenDto } from './dto/refresh-token.dto';
+import { ForgotPasswordDto } from './dto/forgot-password.dto';
+import { ResetPasswordDto } from './dto/reset-password.dto';
 
 @ApiTags('Auth')
 @Controller('auth')
@@ -65,5 +67,53 @@ export class AuthController {
   })
   async refresh(@Body() refreshTokenDto: RefreshTokenDto) {
     return this.authService.refreshToken(refreshTokenDto);
+  }
+
+  /**
+   * POST /api/auth/forgot-password
+   * Gửi mã OTP 6 chữ số về email để đặt lại mật khẩu
+   */
+  @Post('forgot-password')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({
+    summary: 'Quên mật khẩu (gửi OTP qua email)',
+    description:
+      'Gửi mã OTP 6 chữ số (hiệu lực 15 phút) về email đã đăng ký. Luôn trả về 200 để bảo mật thông tin tài khoản.',
+  })
+  @ApiResponse({
+    status: 200,
+    description:
+      'Yêu cầu đã được xử lý (nếu email tồn tại, mã OTP đã được gửi).',
+  })
+  @ApiResponse({
+    status: 400,
+    description: 'Email không đúng định dạng hoặc bị bỏ trống.',
+  })
+  async forgotPassword(@Body() forgotPasswordDto: ForgotPasswordDto) {
+    return this.authService.forgotPassword(forgotPasswordDto);
+  }
+
+  /**
+   * POST /api/auth/reset-password
+   * Xác thực OTP và đặt lại mật khẩu mới
+   */
+  @Post('reset-password')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({
+    summary: 'Đặt lại mật khẩu bằng mã OTP',
+    description:
+      'Xác thực mã OTP 6 chữ số còn hiệu lực và cập nhật mật khẩu mới cho tài khoản.',
+  })
+  @ApiResponse({
+    status: 200,
+    description: 'Đặt lại mật khẩu thành công.',
+  })
+  @ApiResponse({
+    status: 400,
+    description:
+      'Dữ liệu không hợp lệ, mã OTP không chính xác hoặc mã OTP đã hết hạn.',
+  })
+  async resetPassword(@Body() resetPasswordDto: ResetPasswordDto) {
+    return this.authService.resetPassword(resetPasswordDto);
   }
 }

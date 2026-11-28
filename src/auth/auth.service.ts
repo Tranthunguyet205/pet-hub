@@ -1,14 +1,19 @@
 import {
   Injectable,
   UnauthorizedException,
+  BadRequestException,
   InternalServerErrorException,
 } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
 import { ConfigService } from '@nestjs/config';
 import * as bcrypt from 'bcrypt';
+import * as crypto from 'crypto';
 import { PrismaService } from '../prisma/prisma.service';
+import { MailService } from '../mail/mail.service';
 import { LoginDto } from './dto/login.dto';
 import { RefreshTokenDto } from './dto/refresh-token.dto';
+import { ForgotPasswordDto } from './dto/forgot-password.dto';
+import { ResetPasswordDto } from './dto/reset-password.dto';
 
 import { toPublicImageUrl } from '../common/utils/image-url.util';
 
@@ -24,6 +29,7 @@ export class AuthService {
     private readonly prisma: PrismaService,
     private readonly jwtService: JwtService,
     private readonly configService: ConfigService,
+    private readonly mailService: MailService,
   ) {}
 
   /**
@@ -114,6 +120,95 @@ export class AuthService {
     return {
       accessToken: newAccessToken,
       refreshToken, // Trả lại Refresh Token cũ theo yêu cầu
+    };
+  }
+
+  /**
+   * Yêu cầu gửi mã OTP 6 chữ số qua email để đặt lại mật khẩu
+   * Luôn trả về thông báo chung để tránh lộ sự tồn tại của email
+   */
+  async forgotPassword(forgotPasswordDto: ForgotPasswordDto) {
+    const normalizedEmail = forgotPasswordDto.email.toLowerCase().trim();
+    const genericMessage =
+      'Nếu email tồn tại trong hệ thống, mã OTP đặt lại mật khẩu đã được gửi.';
+
+    const user = await this.prisma.user.findFirst({
+      where: {
+        email: normalizedEmail,
+        isDelete: false,
+      },
+    });
+
+    if (!user) {
+      return { message: genericMessage };
+    }
+
+    const otp = crypto.randomInt(100000, 1000000).toString();
+    const saltRounds = 10;
+    const resetOtpHash = await bcrypt.hash(otp, saltRounds);
+    const resetOtpExpiresAt = new Date(Date.now() + 15 * 60 * 1000);
+
+    await this.prisma.user.update({
+      where: { id: user.id },
+      data: {
+        resetOtpHash,
+        resetOtpExpiresAt,
+      },
+    });
+
+    await this.mailService.sendPasswordResetOtp(user.email, otp, user.fullName);
+
+    return { message: genericMessage };
+  }
+
+  /**
+   * Xác thực mã OTP 6 chữ số và đặt lại mật khẩu mới (chỉ dùng 1 lần)
+   */
+  async resetPassword(resetPasswordDto: ResetPasswordDto) {
+    const normalizedEmail = resetPasswordDto.email.toLowerCase().trim();
+
+    const user = await this.prisma.user.findFirst({
+      where: {
+        email: normalizedEmail,
+        isDelete: false,
+      },
+    });
+
+    if (!user || !user.resetOtpHash || !user.resetOtpExpiresAt) {
+      throw new BadRequestException('Mã OTP không hợp lệ hoặc đã hết hạn');
+    }
+
+    if (user.resetOtpExpiresAt <= new Date()) {
+      throw new BadRequestException(
+        'Mã OTP đã hết hạn, vui lòng yêu cầu mã mới',
+      );
+    }
+
+    const isOtpValid = await bcrypt.compare(
+      resetPasswordDto.otp,
+      user.resetOtpHash,
+    );
+    if (!isOtpValid) {
+      throw new BadRequestException('Mã OTP không chính xác');
+    }
+
+    const saltRounds = 10;
+    const passwordHash = await bcrypt.hash(
+      resetPasswordDto.newPassword,
+      saltRounds,
+    );
+
+    await this.prisma.user.update({
+      where: { id: user.id },
+      data: {
+        passwordHash,
+        resetOtpHash: null,
+        resetOtpExpiresAt: null,
+      },
+    });
+
+    return {
+      message: 'Đặt lại mật khẩu thành công',
     };
   }
 
