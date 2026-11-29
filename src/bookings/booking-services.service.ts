@@ -2,6 +2,7 @@ import {
   Injectable,
   NotFoundException,
   BadRequestException,
+  ForbiddenException,
 } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { CreateBookingServiceDto } from './dto/create-booking-service.dto';
@@ -277,6 +278,8 @@ export class BookingServicesService {
   async update(
     id: number,
     updateDto: UpdateBookingServiceDto,
+    currentUserId: number,
+    currentUserRole: Role,
     file?: Express.Multer.File,
   ) {
     // 1. Tìm bản ghi BookingService
@@ -291,6 +294,31 @@ export class BookingServicesService {
     if (!existing) {
       throw new NotFoundException(
         `Không tìm thấy dịch vụ đơn đặt lịch với ID: ${id}`,
+      );
+    }
+
+    /**
+     * Nhân viên chỉ được sửa bước của chính mình.
+     *
+     * Bước chưa gán ai (`staffId === null`) thì vẫn cho sửa: hai bước hệ thống
+     * CHECK_IN / CHECK_OUT không bao giờ được phân công, và nếu admin quên gán một
+     * bước thường thì chặn hết sẽ làm đơn tắc không ai làm được.
+     *
+     * ADMIN không bị giới hạn này.
+     */
+    if (
+      currentUserRole === Role.STAFF &&
+      existing.staffId !== null &&
+      existing.staffId !== currentUserId
+    ) {
+      const owner = await this.prisma.user.findUnique({
+        where: { id: existing.staffId },
+        select: { fullName: true },
+      });
+
+      throw new ForbiddenException(
+        `Bước "${existing.service.name}" do ${owner?.fullName ?? 'nhân viên khác'} phụ trách. ` +
+          'Bạn chỉ có thể cập nhật bước được phân công cho mình.',
       );
     }
 

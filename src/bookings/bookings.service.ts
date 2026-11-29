@@ -1245,7 +1245,7 @@ export class BookingsService {
    * Đếm số booking trên mỗi khung giờ 30 phút, so với capacity tối đa.
    */
   async getAvailability(query: QueryAvailabilityDto) {
-    return this.computeSlotAvailability(query);
+    return this.computeSlotAvailability(query, query.excludeBookingId);
   }
 
   /**
