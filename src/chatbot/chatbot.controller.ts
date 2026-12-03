@@ -1,9 +1,14 @@
-import { Body, Controller, HttpCode, HttpStatus, Post, UseGuards } from '@nestjs/common';
+import { Body, Controller, HttpCode, HttpStatus, Post, Req, UseGuards } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiResponse, ApiTags } from '@nestjs/swagger';
 import { ChatbotService } from './chatbot.service';
+import { ChatbotUserContext } from './chatbot-tools.service';
 import { ChatRequestDto } from './dto/chat-request.dto';
 import { ChatResponseDto } from './dto/chat-response.dto';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
+
+interface AuthenticatedRequest {
+  user: ChatbotUserContext;
+}
 
 @ApiTags('Chatbot')
 @ApiBearerAuth('JWT-auth')
@@ -40,7 +45,10 @@ export class ChatbotController {
     status: HttpStatus.BAD_GATEWAY,
     description: 'Không thể kết nối đến dịch vụ AI Chatbot của Google',
   })
-  async chat(@Body() chatRequestDto: ChatRequestDto): Promise<ChatResponseDto> {
-    return this.chatbotService.sendMessage(chatRequestDto);
+  async chat(
+    @Body() chatRequestDto: ChatRequestDto,
+    @Req() req: AuthenticatedRequest,
+  ): Promise<ChatResponseDto> {
+    return this.chatbotService.sendMessage(chatRequestDto, req.user);
   }
 }
