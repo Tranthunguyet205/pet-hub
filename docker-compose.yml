@@ -19,6 +19,24 @@ services:
     networks:
       - pethub_net
 
+  # SMTP giả cho môi trường dev: nhận hết mail, không gửi ra ngoài Internet.
+  # Xem mail đã "gửi" tại http://localhost:8025 (có cả REST API /api/v1/messages).
+  # Nhờ nó mà test được luồng OTP quên mật khẩu không cần Gmail App Password.
+  # Đổi sang Gmail thật: chỉ cần sửa SMTP_* trong .env, không phải sửa file này.
+  mailpit:
+    image: axllent/mailpit:latest
+    container_name: pethub-mailpit
+    restart: unless-stopped
+    ports:
+      - '8025:8025' # Web UI + API
+      - '1025:1025' # SMTP — mở ra host để `npm run start:dev` ngoài Docker cũng dùng được
+    environment:
+      # Chấp nhận mọi user/pass và cho AUTH khi chưa có TLS — chỉ hợp lý vì đây là máy dev.
+      MP_SMTP_AUTH_ACCEPT_ANY: 1
+      MP_SMTP_AUTH_ALLOW_INSECURE: 1
+    networks:
+      - pethub_net
+
   backend:
     build:
       context: .
@@ -37,6 +55,8 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+      mailpit:
+        condition: service_started
     volumes:
       - ./files:/app/files
     networks:
