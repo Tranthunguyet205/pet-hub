@@ -219,7 +219,7 @@ export class ChatbotToolsService {
         id: true,
         name: true,
         description: true,
-        pricePerHour: true,
+        pricePerNight: true,
         status: true,
       },
       orderBy: { id: 'asc' },
@@ -368,7 +368,7 @@ export class ChatbotToolsService {
         bookingBoardingRoom: {
           select: {
             id: true,
-            pricePerHour: true,
+            pricePerNight: true,
             boardingRoom: {
               select: {
                 id: true,
