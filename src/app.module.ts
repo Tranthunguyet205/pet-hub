@@ -11,6 +11,7 @@ import { ServicesModule } from './services/services.module';
 import { BookingsModule } from './bookings/bookings.module';
 import { BoardingRoomsModule } from './boarding-rooms/boarding-rooms.module';
 import { ChatbotModule } from './chatbot/chatbot.module';
+import { DashboardModule } from './dashboard/dashboard.module';
 
 @Module({
   imports: [
@@ -26,6 +27,7 @@ import { ChatbotModule } from './chatbot/chatbot.module';
     BookingsModule,
     BoardingRoomsModule,
     ChatbotModule,
+    DashboardModule,
   ],
   controllers: [AppController],
   providers: [AppService],
