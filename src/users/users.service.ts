@@ -164,13 +164,20 @@ export class UsersService {
           isDelete: true,
           createdAt: true,
           updatedAt: true,
+          // Chỉ đếm thú cưng chưa bị xóa mềm
+          _count: {
+            select: { pets: { where: { isDelete: false } } },
+          },
         },
       }),
       this.prisma.user.count({ where }),
     ]);
 
     return {
-      data: data.map((user) => this.formatUserAvatar(user)),
+      data: data.map(({ _count, ...user }) => ({
+        ...this.formatUserAvatar(user),
+        petCount: _count.pets,
+      })),
       meta: {
         total,
         page,
