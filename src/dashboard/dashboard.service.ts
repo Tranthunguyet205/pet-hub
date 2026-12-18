@@ -1,41 +1,18 @@
 import { Injectable } from '@nestjs/common';
-import {
-  BookingStatus,
-  PaymentStatus,
-  Prisma,
-  RoomStatus,
-  ServiceCategory,
-  ServiceItemStatus,
-} from '@prisma/client';
+import { BookingStatus, Prisma, RoomStatus, ServiceItemStatus } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
+import { businessDateString, businessDayStart } from '../common/utils/business-time.util';
 import {
-  businessDateString,
-  businessDayStart,
-} from '../common/utils/business-time.util';
+  DateRange,
+  OPERATIONAL_CATEGORIES,
+  VOID_STATUSES,
+  revenueBookingWhere,
+} from '../common/utils/revenue.util';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
 /** Số dòng tối đa của bảng "Dịch vụ phổ biến" và "Hiệu suất nhân viên" */
 const TOP_LIMIT = 5;
-
-/** Các bước vận hành, không phải dịch vụ khách chọn mua nên không đưa vào thống kê */
-const OPERATIONAL_CATEGORIES: ServiceCategory[] = [
-  ServiceCategory.CHECK_IN,
-  ServiceCategory.CHECK_OUT,
-  ServiceCategory.ASSIGN_ROOM,
-];
-
-/** Đơn không diễn ra: không tính vào lượt đặt, số ca hay doanh thu */
-const VOID_STATUSES: BookingStatus[] = [
-  BookingStatus.CANCELLED,
-  BookingStatus.NO_SHOW,
-];
-
-/** Khoảng thời gian nửa mở [gte, lt) */
-interface DateRange {
-  gte: Date;
-  lt: Date;
-}
 
 @Injectable()
 export class DashboardService {
@@ -68,6 +45,7 @@ export class DashboardService {
       activeBookings,
       popularServices,
       staffPerformance,
+      reviews,
     ] = await Promise.all([
       this.countBookings(today),
       this.countBookings(sameDayLastWeek),
@@ -85,6 +63,7 @@ export class DashboardService {
       }),
       this.getPopularServices(thisMonth),
       this.getStaffPerformance(thisMonth),
+      this.getReviewStats(thisMonth),
     ]);
 
     return {
@@ -105,6 +84,7 @@ export class DashboardService {
       services: { completedToday, activeBookings },
       popularServices,
       staffPerformance,
+      reviews,
     };
   }
 
@@ -131,30 +111,45 @@ export class DashboardService {
     });
   }
 
-  /**
-   * Doanh thu = tổng `totalAmount` của các đơn COMPLETED, tính vào ngày trả thú cưng
-   * (actualEndTime của bước CHECK_OUT, ghi cùng lúc chốt tiền ở updateStatus).
-   *
-   * Không dựa vào paidAt / paymentStatus = PAID vì chưa endpoint nào ghi các cột đó.
-   * Khi có module thanh toán thì đổi điều kiện ở đây.
-   */
+  /** Doanh thu trong khoảng, xem điều kiện ở revenueBookingWhere */
   private async sumRevenue(range: DateRange): Promise<number> {
     const result = await this.prisma.booking.aggregate({
-      where: {
-        isDelete: false,
-        status: BookingStatus.COMPLETED,
-        paymentStatus: { not: PaymentStatus.REFUNDED },
-        bookingServices: {
-          some: {
-            service: { category: ServiceCategory.CHECK_OUT },
-            actualEndTime: range,
-          },
-        },
-      },
+      where: revenueBookingWhere(range),
       _sum: { totalAmount: true },
     });
 
     return result._sum.totalAmount ?? 0;
+  }
+
+  /**
+   * Điểm đánh giá trung bình: toàn thời gian (thẻ KPI chính) và riêng tháng này
+   * (tính theo ngày khách gửi đánh giá). Bỏ đánh giá đã bị admin ẩn.
+   * averageRating = null khi chưa có đánh giá nào, để giao diện không hiện "0 sao".
+   */
+  private async getReviewStats(thisMonth: DateRange) {
+    const [allTime, monthly] = await Promise.all([
+      this.prisma.review.aggregate({
+        where: { isDelete: false },
+        _avg: { rating: true },
+        _count: { _all: true },
+      }),
+      this.prisma.review.aggregate({
+        where: { isDelete: false, createdAt: thisMonth },
+        _avg: { rating: true },
+        _count: { _all: true },
+      }),
+    ]);
+    const round = (value: number | null) =>
+      value === null ? null : Math.round(value * 10) / 10;
+
+    return {
+      averageRating: round(allTime._avg.rating),
+      totalReviews: allTime._count._all,
+      thisMonth: {
+        averageRating: round(monthly._avg.rating),
+        totalReviews: monthly._count._all,
+      },
+    };
   }
 
   /** Phòng đang bảo trì không nhận được khách nên không nằm trong mẫu số công suất */
@@ -251,15 +246,74 @@ export class DashboardService {
       )
       .slice(0, TOP_LIMIT);
 
-    const staffs = await this.prisma.user.findMany({
-      where: { id: { in: top.map((s) => s.staffId) } },
-      select: { id: true, fullName: true },
-    });
+    const staffIds = top.map((s) => s.staffId);
+    const [staffs, ratingById] = await Promise.all([
+      this.prisma.user.findMany({
+        where: { id: { in: staffIds } },
+        select: { id: true, fullName: true },
+      }),
+      this.getStaffRatings(staffIds, range),
+    ]);
     const nameById = new Map(staffs.map((s) => [s.id, s.fullName]));
 
-    return top.map((s) => ({
-      ...s,
-      fullName: nameById.get(s.staffId) ?? `Nhân viên #${s.staffId}`,
-    }));
+    return top.map((s) => {
+      const rating = ratingById.get(s.staffId);
+      return {
+        ...s,
+        fullName: nameById.get(s.staffId) ?? `Nhân viên #${s.staffId}`,
+        // null khi tháng này nhân viên chưa có đánh giá nào
+        averageRating: rating
+          ? Math.round((rating.sum / rating.count) * 10) / 10
+          : null,
+        reviewCount: rating?.count ?? 0,
+      };
+    });
+  }
+
+  /**
+   * Điểm đánh giá của từng nhân viên, theo đánh giá khách gửi trong khoảng (không gồm đánh giá đã ẩn).
+   * Đánh giá gắn với cả đơn, nên tính cho MỌI nhân viên làm dịch vụ trong đơn đó, mỗi người
+   * một lần — giống cách tính `byStaff` ở GET /reviews/stats.
+   */
+  private async getStaffRatings(staffIds: number[], range: DateRange) {
+    const ratingById = new Map<number, { sum: number; count: number }>();
+    if (staffIds.length === 0) return ratingById;
+
+    const staffServiceWhere: Prisma.BookingServiceWhereInput = {
+      staffId: { in: staffIds },
+      service: { category: { notIn: OPERATIONAL_CATEGORIES } },
+    };
+    const reviews = await this.prisma.review.findMany({
+      where: {
+        isDelete: false,
+        createdAt: range,
+        booking: { bookingServices: { some: staffServiceWhere } },
+      },
+      select: {
+        rating: true,
+        booking: {
+          select: {
+            bookingServices: {
+              where: staffServiceWhere,
+              select: { staffId: true },
+            },
+          },
+        },
+      },
+    });
+
+    for (const review of reviews) {
+      const reviewedStaff = new Set(
+        review.booking.bookingServices.map((bs) => bs.staffId!),
+      );
+      for (const staffId of reviewedStaff) {
+        const entry = ratingById.get(staffId) ?? { sum: 0, count: 0 };
+        entry.sum += review.rating;
+        entry.count += 1;
+        ratingById.set(staffId, entry);
+      }
+    }
+
+    return ratingById;
   }
 }

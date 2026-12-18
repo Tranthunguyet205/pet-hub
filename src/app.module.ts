@@ -12,6 +12,9 @@ import { BookingsModule } from './bookings/bookings.module';
 import { BoardingRoomsModule } from './boarding-rooms/boarding-rooms.module';
 import { ChatbotModule } from './chatbot/chatbot.module';
 import { DashboardModule } from './dashboard/dashboard.module';
+import { InvoicesModule } from './invoices/invoices.module';
+import { ReviewsModule } from './reviews/reviews.module';
+import { ReportsModule } from './reports/reports.module';
 
 @Module({
   imports: [
@@ -28,10 +31,11 @@ import { DashboardModule } from './dashboard/dashboard.module';
     BoardingRoomsModule,
     ChatbotModule,
     DashboardModule,
+    InvoicesModule,
+    ReviewsModule,
+    ReportsModule,
   ],
   controllers: [AppController],
   providers: [AppService],
 })
 export class AppModule {}
-
-

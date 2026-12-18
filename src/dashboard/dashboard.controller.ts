@@ -27,8 +27,8 @@ export class DashboardController {
   @ApiOperation({
     summary: 'Số liệu tổng quan cho Dashboard (Admin Only)',
     description:
-      'Đơn hôm nay, doanh thu, công suất phòng, dịch vụ hoàn thành, dịch vụ phổ biến và ' +
-      'hiệu suất nhân viên trong tháng. Ngày/tháng tính theo giờ Việt Nam.',
+      'Đơn hôm nay, doanh thu, công suất phòng, dịch vụ hoàn thành, dịch vụ phổ biến, ' +
+      'hiệu suất nhân viên trong tháng và điểm đánh giá trung bình. Ngày/tháng tính theo giờ Việt Nam.',
   })
   @ApiResponse({ status: 200, description: 'Số liệu tổng quan.' })
   @ApiResponse({

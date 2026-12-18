@@ -100,6 +100,19 @@ export const BOOKING_STATUS_LABELS: Record<BookingStatus, string> = {
  */
 export const CANCEL_DEADLINE_HOURS = 12;
 
+/**
+ * Đánh giá của đơn (null nếu chưa có), để chủ nuôi biết đơn nào còn cần đánh giá mà không
+ * phải gọi /reviews cho từng đơn. Gồm cả đánh giá đã bị admin ẩn (isDelete = true):
+ * đơn đó không đánh giá lại được nên giao diện cần biết để không hiện form.
+ */
+const BOOKING_REVIEW_SELECT = {
+  id: true,
+  rating: true,
+  comment: true,
+  isDelete: true,
+  createdAt: true,
+} satisfies Prisma.ReviewSelect;
+
 @Injectable()
 export class BookingsService {
   constructor(private readonly prisma: PrismaService) {}
@@ -477,6 +490,7 @@ export class BookingsService {
             boardingRoom: true,
           },
         },
+        review: { select: BOOKING_REVIEW_SELECT },
       },
     });
 
@@ -1210,6 +1224,7 @@ export class BookingsService {
           boardingRoom: true,
         },
       },
+      review: { select: BOOKING_REVIEW_SELECT },
     };
 
     const [data, total] = await Promise.all([
