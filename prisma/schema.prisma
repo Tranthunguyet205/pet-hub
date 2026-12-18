@@ -30,6 +30,7 @@ model User {
   pets             Pet[]
   customerBookings Booking[]        @relation("CustomerBookings")
   assignedServices BookingService[] @relation("StaffServices")
+  reviews          Review[]
 }
 
 // ==========================================
@@ -116,6 +117,7 @@ model Booking {
   // Relations
   bookingServices     BookingService[]
   bookingBoardingRoom BookingBoardingRoom?
+  review              Review?
 
   @@index([userId])
   @@index([petId])
@@ -174,7 +176,29 @@ model BoardingRoom {
 }
 
 // ==========================================
-// 6. ENUMS
+// 6. RATING & REVIEW
+// ==========================================
+
+// Mỗi đơn đã hoàn thành chỉ được đánh giá 1 lần (bookingId unique).
+// Admin ẩn đánh giá bằng isDelete; đơn đó không đánh giá lại được.
+model Review {
+  id        Int      @id @default(autoincrement())
+  bookingId Int      @unique
+  booking   Booking  @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+  userId    Int
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  rating    Int // 1 đến 5 sao
+  comment   String?
+  isDelete  Boolean  @default(false)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([userId])
+  @@index([rating])
+}
+
+// ==========================================
+// 7. ENUMS
 // ==========================================
 
 enum Role {
