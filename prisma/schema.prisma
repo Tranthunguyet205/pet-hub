@@ -30,6 +30,7 @@ model User {
   pets             Pet[]
   customerBookings Booking[]        @relation("CustomerBookings")
   assignedServices BookingService[] @relation("StaffServices")
+  reviews          Review[]
 }
 
 // ==========================================
@@ -92,8 +93,22 @@ model Booking {
   bookingType BookingType
   status      BookingStatus @default(PENDING)
 
+  // Payment information
+  totalAmount   Int           @default(0)
+  paymentStatus PaymentStatus @default(UNPAID)
+  paymentMethod PaymentMethod?
+  paidAt        DateTime?
+  paymentNote   String?
+
   expectedCheckInDate  DateTime?
   expectedCheckOutDate DateTime?
+
+  // Ghi chú của chủ nuôi khi đặt lịch
+  notes String?
+
+  // Thông tin hủy đơn
+  cancelReason String?
+  cancelledAt  DateTime?
 
   isDelete  Boolean  @default(false)
   createdAt DateTime @default(now())
@@ -102,11 +117,13 @@ model Booking {
   // Relations
   bookingServices     BookingService[]
   bookingBoardingRoom BookingBoardingRoom?
+  review              Review?
 
   @@index([userId])
   @@index([petId])
   @@index([bookingType])
   @@index([status])
+  @@index([paymentStatus])
 }
 
 model BookingService {
@@ -121,6 +138,7 @@ model BookingService {
   actualEndTime   DateTime?
   status          ServiceItemStatus @default(PENDING)
   imageUrl        String?
+  notes           String?
   price           Int
   createdAt       DateTime          @default(now())
   updatedAt       DateTime          @updatedAt
@@ -130,12 +148,12 @@ model BookingService {
 }
 
 model BookingBoardingRoom {
-  id             Int          @id @default(autoincrement())
-  bookingId      Int          @unique
-  booking        Booking      @relation(fields: [bookingId], references: [id], onDelete: Cascade)
-  boardingRoomId Int
-  boardingRoom   BoardingRoom @relation(fields: [boardingRoomId], references: [id])
-  pricePerHour   Int
+  id              Int          @id @default(autoincrement())
+  bookingId       Int          @unique
+  booking         Booking      @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+  boardingRoomId  Int
+  boardingRoom    BoardingRoom @relation(fields: [boardingRoomId], references: [id])
+  pricePerNight   Int
 
   @@index([boardingRoomId])
 }
@@ -145,20 +163,42 @@ model BookingBoardingRoom {
 // ==========================================
 
 model BoardingRoom {
-  id           Int        @id @default(autoincrement())
-  name         String     @unique // Tên phòng/chuồng (ví dụ: "Phòng VIP 01", "Chuồng Standard 02")
-  description  String
-  imageUrl     String?
-  pricePerHour Int
-  status       RoomStatus @default(AVAILABLE)
-  isDelete     Boolean    @default(false)
+  id            Int        @id @default(autoincrement())
+  name          String     @unique // Tên phòng/chuồng (ví dụ: "Phòng VIP 01", "Chuồng Standard 02")
+  description   String
+  imageUrl      String?
+  pricePerNight Int
+  status        RoomStatus @default(AVAILABLE)
+  isDelete      Boolean    @default(false)
 
   // Relations
   bookingBoardingRooms BookingBoardingRoom[]
 }
 
 // ==========================================
-// 6. ENUMS
+// 6. RATING & REVIEW
+// ==========================================
+
+// Mỗi đơn đã hoàn thành chỉ được đánh giá 1 lần (bookingId unique).
+// Admin ẩn đánh giá bằng isDelete; đơn đó không đánh giá lại được.
+model Review {
+  id        Int      @id @default(autoincrement())
+  bookingId Int      @unique
+  booking   Booking  @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+  userId    Int
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  rating    Int // 1 đến 5 sao
+  comment   String?
+  isDelete  Boolean  @default(false)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([userId])
+  @@index([rating])
+}
+
+// ==========================================
+// 7. ENUMS
 // ==========================================
 
 enum Role {
@@ -200,9 +240,11 @@ enum BookingType {
 enum BookingStatus {
   PENDING // Chờ tiếp nhận / chờ xử lý
   CONFIRMED // Đã tiếp nhận đơn booking
+  CHECKED_IN // Thú cưng đã được tiếp nhận tại cơ sở
   IN_PROGRESS // Đang thực hiện dịch vụ
   COMPLETED // Hoàn tất (Done)
   CANCELLED // Đã hủy (Cancel)
+  NO_SHOW // Khách không đến
 }
 
 enum RoomStatus {
@@ -215,4 +257,16 @@ enum ServiceItemStatus {
   PENDING
   IN_PROGRESS
   COMPLETED
+}
+
+enum PaymentStatus {
+  UNPAID
+  PAID
+  REFUNDED
+}
+
+enum PaymentMethod {
+  CASH
+  BANK_TRANSFER
+  ONLINE
 }
