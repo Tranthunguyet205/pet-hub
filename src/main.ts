@@ -6,10 +6,56 @@ import { useContainer } from 'class-validator';
 import { join } from 'path';
 import { AppModule } from './app.module';
 
+function validateRequiredSecurityEnv() {
+  const requiredVars = ['JWT_SECRET', 'JWT_REFRESH_SECRET'];
+  const missing = requiredVars.filter(
+    (name) => !process.env[name] || !process.env[name]!.trim(),
+  );
+
+  if (missing.length > 0) {
+    throw new Error(
+      `Thiếu biến môi trường bảo mật bắt buộc: ${missing.join(', ')}. Vui lòng cấu hình trong .env trước khi khởi động.`,
+    );
+  }
+}
+
+function getTrustedCorsOrigins(): string[] {
+  const envOrigins = (process.env.CORS_ORIGINS ?? '')
+    .split(',')
+    .map((origin) => origin.trim())
+    .filter(Boolean);
+
+  if (envOrigins.length > 0) {
+    return envOrigins;
+  }
+
+  const defaults = [
+    'http://localhost:3000',
+    'http://localhost:5173',
+    'http://127.0.0.1:5173',
+    'http://localhost:4173',
+  ];
+  if (process.env.APP_URL?.trim()) {
+    defaults.push(process.env.APP_URL.trim().replace(/\/+$/, ''));
+  }
+  return Array.from(new Set(defaults));
+}
+
 async function bootstrap() {
+  validateRequiredSecurityEnv();
+
+  const trustedOrigins = getTrustedCorsOrigins();
+
   const app = await NestFactory.create<NestExpressApplication>(AppModule, {
     cors: {
-      origin: '*',
+      origin: (origin, callback) => {
+        // Cho phép request không có Origin header (server-to-server, curl, Swagger cùng host)
+        if (!origin || trustedOrigins.includes(origin)) {
+          return callback(null, true);
+        }
+        return callback(new Error(`Origin ${origin} không nằm trong danh sách CORS được phép`), false);
+      },
+      credentials: true,
       methods: ['GET', 'HEAD', 'PUT', 'PATCH', 'POST', 'DELETE', 'OPTIONS'],
       allowedHeaders: ['Content-Type', 'Authorization', 'Accept', 'ngrok-skip-browser-warning'],
     },

@@ -6,6 +6,12 @@ import {
   Matches,
   MinLength,
 } from 'class-validator';
+import {
+  PASSWORD_MIN_LENGTH,
+  PASSWORD_MIN_LENGTH_MESSAGE,
+  PASSWORD_STRENGTH_MESSAGE,
+  PASSWORD_STRENGTH_REGEX,
+} from '../../common/validators/password-policy';
 
 export class ResetPasswordDto {
   @ApiProperty({
@@ -26,12 +32,14 @@ export class ResetPasswordDto {
   otp: string;
 
   @ApiProperty({
-    description: 'Mật khẩu mới (tối thiểu 6 ký tự)',
+    description:
+      'Mật khẩu mới (tối thiểu 8 ký tự, gồm chữ hoa, chữ thường, số và ký tự đặc biệt)',
     example: 'NewPassword123@',
-    minLength: 6,
+    minLength: PASSWORD_MIN_LENGTH,
   })
   @IsString({ message: 'Mật khẩu mới phải là chuỗi ký tự' })
   @IsNotEmpty({ message: 'Mật khẩu mới không được để trống' })
-  @MinLength(6, { message: 'Mật khẩu mới phải có tối thiểu 6 ký tự' })
+  @MinLength(PASSWORD_MIN_LENGTH, { message: PASSWORD_MIN_LENGTH_MESSAGE })
+  @Matches(PASSWORD_STRENGTH_REGEX, { message: PASSWORD_STRENGTH_MESSAGE })
   newPassword: string;
 }
