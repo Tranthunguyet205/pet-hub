@@ -222,6 +222,65 @@ export class BookingsService {
 
 
   /**
+   * Kiểm tra tính hợp lệ của mốc thời gian nhận/trả cho cả tạo mới và cập nhật đơn.
+   */
+  private validateBookingSchedule(
+    bookingType: BookingType,
+    rawCheckIn: Date | string | null | undefined,
+    rawCheckOut: Date | string | null | undefined,
+    options?: { requireFutureCheckIn?: boolean },
+  ): { checkInDate: Date; checkOutDate: Date | null } {
+    if (!rawCheckIn) {
+      throw new BadRequestException(
+        'Đơn đặt lịch bắt buộc phải có ngày giờ nhận thú cưng (expectedCheckInDate)',
+      );
+    }
+
+    const checkInDate =
+      rawCheckIn instanceof Date ? rawCheckIn : new Date(rawCheckIn);
+    if (Number.isNaN(checkInDate.getTime())) {
+      throw new BadRequestException(
+        'expectedCheckInDate phải đúng định dạng ngày giờ hợp lệ ISO 8601',
+      );
+    }
+
+    if (
+      options?.requireFutureCheckIn &&
+      checkInDate.getTime() <= Date.now()
+    ) {
+      throw new BadRequestException(
+        'Thời gian nhận thú cưng dự kiến (expectedCheckInDate) phải lớn hơn thời điểm hiện tại',
+      );
+    }
+
+    if (bookingType === BookingType.BOARDING && !rawCheckOut) {
+      throw new BadRequestException(
+        'Đơn lưu trú bắt buộc phải có ngày giờ trả thú cưng (expectedCheckOutDate)',
+      );
+    }
+
+    const checkOutDate = rawCheckOut
+      ? rawCheckOut instanceof Date
+        ? rawCheckOut
+        : new Date(rawCheckOut)
+      : null;
+
+    if (checkOutDate && Number.isNaN(checkOutDate.getTime())) {
+      throw new BadRequestException(
+        'expectedCheckOutDate phải đúng định dạng ngày giờ hợp lệ ISO 8601',
+      );
+    }
+
+    if (checkOutDate && checkOutDate.getTime() <= checkInDate.getTime()) {
+      throw new BadRequestException(
+        'Thời gian check-out dự kiến phải sau thời gian check-in dự kiến',
+      );
+    }
+
+    return { checkInDate, checkOutDate };
+  }
+
+  /**
    * Tạo Booking mới
    * - OWNER: Tự động gán userId = req.user.id, petId phải thuộc về chính mình.
    * - ADMIN / STAFF: Có thể truyền userId hoặc tự động lấy theo pet.userId.
@@ -271,38 +330,15 @@ export class BookingsService {
       }
     }
 
-    // 3. Đơn BOARDING bắt buộc có cả ngày nhận và ngày trả.
-    // Thiếu ngày trả -> calculateBookingCost() fallback về thời điểm hiện tại,
-    // khiến tiền phòng của đơn tự tăng theo thời gian thực.
-    if (createBookingDto.bookingType === BookingType.BOARDING) {
-      if (!createBookingDto.expectedCheckInDate) {
-        throw new BadRequestException(
-          'Đơn lưu trú bắt buộc phải có ngày giờ nhận thú cưng (expectedCheckInDate)',
-        );
-      }
-      if (!createBookingDto.expectedCheckOutDate) {
-        throw new BadRequestException(
-          'Đơn lưu trú bắt buộc phải có ngày giờ trả thú cưng (expectedCheckOutDate)',
-        );
-      }
-    }
-
-    // Kiểm tra ngày giờ dự kiến (nếu có cả 2 trường)
-    if (
-      createBookingDto.expectedCheckInDate &&
-      createBookingDto.expectedCheckOutDate
-    ) {
-      const checkInTime = new Date(createBookingDto.expectedCheckInDate).getTime();
-      const checkOutTime = new Date(
-        createBookingDto.expectedCheckOutDate,
-      ).getTime();
-
-      if (checkOutTime < checkInTime) {
-        throw new BadRequestException(
-          'Thời gian check-out dự kiến phải sau thời gian check-in dự kiến',
-        );
-      }
-    }
+    // 3. Kiểm tra thời gian nhận/trả hợp lệ.
+    // Mọi đơn (GROOMING & BOARDING) đều bắt buộc có expectedCheckInDate;
+    // đơn BOARDING bắt buộc có thêm expectedCheckOutDate và checkOut > checkIn.
+    const { checkInDate, checkOutDate } = this.validateBookingSchedule(
+      createBookingDto.bookingType,
+      createBookingDto.expectedCheckInDate,
+      createBookingDto.expectedCheckOutDate,
+      { requireFutureCheckIn: true },
+    );
 
     // 4. Kiểm tra dịch vụ theo loại booking
     const hasServiceIds =
@@ -358,37 +394,29 @@ export class BookingsService {
 
     // 6. Thực thi Transaction tạo Booking và các BookingService
     // Khóa slot + petId + kiểm tra sức chứa & trùng lịch bên trong transaction để tránh TOCTOU.
-    const checkInDate = createBookingDto.expectedCheckInDate
-      ? new Date(createBookingDto.expectedCheckInDate)
-      : null;
-
     const result = await this.prisma.$transaction(async (tx) => {
-      if (checkInDate) {
-        const slotLockKey = `${businessDateString(checkInDate)}:${businessTimeKey(checkInDate)}`;
-        await acquireBookingAdvisoryLock(
-          tx,
-          BookingLockNamespace.SLOT,
-          slotLockKey,
-        );
-        await acquireBookingAdvisoryLock(
-          tx,
-          BookingLockNamespace.PET,
-          createBookingDto.petId,
-        );
+      const slotLockKey = `${businessDateString(checkInDate)}:${businessTimeKey(checkInDate)}`;
+      await acquireBookingAdvisoryLock(
+        tx,
+        BookingLockNamespace.SLOT,
+        slotLockKey,
+      );
+      await acquireBookingAdvisoryLock(
+        tx,
+        BookingLockNamespace.PET,
+        createBookingDto.petId,
+      );
 
-        await this.assertSlotAvailable(checkInDate, undefined, tx);
+      await this.assertSlotAvailable(checkInDate, undefined, tx);
 
-        const newRange = getBookingTimeRange({
-          expectedCheckInDate: checkInDate,
-          expectedCheckOutDate: createBookingDto.expectedCheckOutDate
-            ? new Date(createBookingDto.expectedCheckOutDate)
-            : null,
-          bookingServices: allServicesToCreate.map((sv) => ({ service: sv })),
-        });
+      const newRange = getBookingTimeRange({
+        expectedCheckInDate: checkInDate,
+        expectedCheckOutDate: checkOutDate,
+        bookingServices: allServicesToCreate.map((sv) => ({ service: sv })),
+      });
 
-        if (newRange) {
-          await assertNoPetConflict(tx, createBookingDto.petId, newRange);
-        }
+      if (newRange) {
+        await assertNoPetConflict(tx, createBookingDto.petId, newRange);
       }
 
       const booking = await tx.booking.create({
@@ -397,12 +425,8 @@ export class BookingsService {
           petId: createBookingDto.petId,
           bookingType: createBookingDto.bookingType,
           status: BookingStatus.PENDING,
-          expectedCheckInDate: createBookingDto.expectedCheckInDate
-            ? new Date(createBookingDto.expectedCheckInDate)
-            : null,
-          expectedCheckOutDate: createBookingDto.expectedCheckOutDate
-            ? new Date(createBookingDto.expectedCheckOutDate)
-            : null,
+          expectedCheckInDate: checkInDate,
+          expectedCheckOutDate: checkOutDate,
           notes: createBookingDto.notes?.trim() || null,
         },
       });
@@ -641,6 +665,15 @@ export class BookingsService {
       ServiceCategory.CHECK_OUT,
     ];
 
+    if (updateBookingDto.expectedCheckInDate !== undefined) {
+      const requestedCheckIn = new Date(updateBookingDto.expectedCheckInDate);
+      if (Number.isNaN(requestedCheckIn.getTime())) {
+        throw new BadRequestException(
+          'expectedCheckInDate phải đúng định dạng ngày giờ hợp lệ ISO 8601',
+        );
+      }
+    }
+
     await this.prisma.$transaction(async (tx) => {
       // Khóa theo thứ tự cố định: SLOT -> PET -> BOOKING -> STAFF
       if (updateBookingDto.expectedCheckInDate !== undefined) {
@@ -696,28 +729,25 @@ export class BookingsService {
       }
 
       // 2. Ngày giờ: hợp nhất giá trị mới với giá trị đang có rồi mới validate
-      const nextCheckIn =
+      const rawNextCheckIn =
         updateBookingDto.expectedCheckInDate !== undefined
-          ? new Date(updateBookingDto.expectedCheckInDate)
+          ? updateBookingDto.expectedCheckInDate
           : booking.expectedCheckInDate;
-      const nextCheckOut =
+      const rawNextCheckOut =
         updateBookingDto.expectedCheckOutDate !== undefined
-          ? new Date(updateBookingDto.expectedCheckOutDate)
+          ? updateBookingDto.expectedCheckOutDate
           : booking.expectedCheckOutDate;
 
-      if (nextCheckIn && nextCheckOut && nextCheckOut < nextCheckIn) {
-        throw new BadRequestException(
-          'Thời gian check-out dự kiến phải sau thời gian check-in dự kiến',
+      const { checkInDate: nextCheckIn, checkOutDate: nextCheckOut } =
+        this.validateBookingSchedule(
+          booking.bookingType,
+          rawNextCheckIn,
+          rawNextCheckOut,
+          {
+            requireFutureCheckIn:
+              updateBookingDto.expectedCheckInDate !== undefined,
+          },
         );
-      }
-
-      if (booking.bookingType === BookingType.BOARDING) {
-        if (!nextCheckIn || !nextCheckOut) {
-          throw new BadRequestException(
-            'Đơn lưu trú bắt buộc phải có cả ngày giờ nhận và ngày giờ trả thú cưng',
-          );
-        }
-      }
 
       // 3. Dịch vụ: nếu truyền serviceIds thì thay toàn bộ phần khách chọn
       if (
@@ -749,7 +779,7 @@ export class BookingsService {
       );
 
       // 4. Chống trùng lịch khi đổi lịch hẹn hoặc đổi dịch vụ
-      if (timingChanged && nextCheckIn) {
+      if (timingChanged) {
         if (assignedStaffIds.length > 0) {
           await acquireBookingAdvisoryLocks(
             tx,

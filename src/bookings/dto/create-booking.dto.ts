@@ -48,12 +48,12 @@ export class CreateBookingDto {
   })
   userId?: number;
 
-  @ApiPropertyOptional({
+  @ApiProperty({
     description:
       'Thời gian dự kiến check-in (Định dạng ISO 8601: YYYY-MM-DDTHH:mm:ssZ)',
     example: '2026-10-15T09:00:00.000Z',
   })
-  @IsOptional()
+  @IsNotEmpty({ message: 'expectedCheckInDate không được để trống' })
   @IsDateString(
     {},
     {
@@ -61,7 +61,7 @@ export class CreateBookingDto {
         'expectedCheckInDate phải đúng định dạng ngày giờ hợp lệ ISO 8601',
     },
   )
-  expectedCheckInDate?: string;
+  expectedCheckInDate: string;
 
   @ApiPropertyOptional({
     description:
