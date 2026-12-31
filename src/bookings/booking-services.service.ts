@@ -10,10 +10,12 @@ import { UpdateBookingServiceDto } from './dto/update-booking-service.dto';
 import { BookingStatus, Role, ServiceCategory } from '@prisma/client';
 import { ALLOWED_BOOKING_SERVICE_CATEGORIES } from './bookings.service';
 import {
-  conflictSearchWindow,
+  BookingLockNamespace,
+  acquireBookingAdvisoryLock,
+  acquireBookingAdvisoryLocks,
+  assertNoPetConflict,
+  assertStaffAvailable,
   getBookingTimeRange,
-  rangesOverlap,
-  TimeRange,
 } from './utils/booking-time.util';
 import { toPublicImageUrl } from '../common/utils/image-url.util';
 import { join } from 'path';
@@ -22,88 +24,6 @@ import * as fs from 'fs';
 @Injectable()
 export class BookingServicesService {
   constructor(private readonly prisma: PrismaService) {}
-
-  /**
-   * Helper xóa file ảnh vật lý khỏi ổ đĩa
-   */
-  /**
-   * Khoảng thời gian mà một đơn chiếm dụng.
-   * @param extraDurationMinutes thời lượng của dịch vụ sắp thêm vào đơn
-   */
-  private async getBookingRange(
-    bookingId: number,
-    extraDurationMinutes = 0,
-  ): Promise<TimeRange | null> {
-    const booking = await this.prisma.booking.findFirst({
-      where: { id: bookingId, isDelete: false },
-      include: { bookingServices: { include: { service: true } } },
-    });
-    return getBookingTimeRange(booking, extraDurationMinutes);
-  }
-
-  /**
-   * Spec mục 11 — "Nhân viên không được có 2 booking trùng thời gian".
-   *
-   * Trước đây việc gán nhân viên chỉ kiểm tra user tồn tại và đúng role STAFF,
-   * không hỏi nhân viên đó có rảnh hay không, nên một người có thể bị xếp
-   * nhiều ca cùng lúc.
-   *
-   * @param currentBookingId đơn đang được gán — phải loại ra khỏi phép so sánh,
-   *   vì một nhân viên phụ trách nhiều bước TRONG CÙNG một đơn là chuyện bình thường
-   *   (và chính là luồng phân công ở trang admin).
-   */
-  private async assertStaffAvailable(
-    staffId: number,
-    range: TimeRange | null,
-    currentBookingId: number,
-  ) {
-    if (!range) return; // Đơn chưa có giờ hẹn thì không xét được trùng
-
-    const window = conflictSearchWindow(range);
-
-    const assignments = await this.prisma.bookingService.findMany({
-      where: {
-        staffId,
-        bookingId: { not: currentBookingId },
-        booking: {
-          isDelete: false,
-          status: {
-            notIn: [
-              BookingStatus.COMPLETED,
-              BookingStatus.CANCELLED,
-              BookingStatus.NO_SHOW,
-            ],
-          },
-          expectedCheckInDate: window,
-        },
-      },
-      include: {
-        booking: {
-          include: { bookingServices: { include: { service: true } } },
-        },
-      },
-    });
-
-    // Query đã loại đơn hiện tại, nên mọi dòng ở đây đều thuộc đơn KHÁC.
-    // Một đơn có thể có nhiều bước cùng nhân viên nên chỉ cần xét mỗi đơn một lần.
-    const seen = new Set<number>();
-    for (const item of assignments) {
-      if (seen.has(item.bookingId)) continue;
-      seen.add(item.bookingId);
-
-      const otherRange = getBookingTimeRange(item.booking);
-      if (otherRange && rangesOverlap(range, otherRange)) {
-        const staff = await this.prisma.user.findUnique({
-          where: { id: staffId },
-          select: { fullName: true },
-        });
-        throw new BadRequestException(
-          `Nhân viên ${staff?.fullName ?? staffId} đã có ca khác trùng khung giờ này ` +
-            `(đơn #${item.bookingId}). Vui lòng chọn nhân viên khác.`,
-        );
-      }
-    }
-  }
 
   /**
    * So sánh ảnh client gửi lên với ảnh đang lưu trong DB.
@@ -154,118 +74,178 @@ export class BookingServicesService {
    * Tạo / Thêm mới một dịch vụ vào đơn đặt lịch
    */
   async create(createDto: CreateBookingServiceDto) {
-    // 1. Kiểm tra đơn đặt lịch tồn tại và chưa bị soft-delete
-    const booking = await this.prisma.booking.findFirst({
+    // Đọc trước petId để giữ thứ tự khóa cố định: PET -> BOOKING -> STAFF
+    const initialBooking = await this.prisma.booking.findFirst({
       where: {
         id: createDto.bookingId,
         isDelete: false,
       },
+      select: {
+        id: true,
+        petId: true,
+      },
     });
 
-    if (!booking) {
+    if (!initialBooking) {
       throw new NotFoundException(
         `Không tìm thấy đơn đặt lịch với ID: ${createDto.bookingId}`,
       );
     }
 
-    // 2. Kiểm tra dịch vụ tồn tại
-    const service = await this.prisma.service.findFirst({
-      where: {
-        id: createDto.serviceId,
-        isDelete: false,
-      },
-    });
-
-    if (!service) {
-      throw new NotFoundException(
-        `Không tìm thấy dịch vụ với ID: ${createDto.serviceId}`,
+    const created = await this.prisma.$transaction(async (tx) => {
+      await acquireBookingAdvisoryLock(
+        tx,
+        BookingLockNamespace.PET,
+        initialBooking.petId,
       );
-    }
-
-    // 2b. Không cho thêm tay hai bước hệ thống CHECK_IN / CHECK_OUT
-    // (chúng được tạo tự động khi đặt lịch, thêm nữa sẽ sinh bước trùng)
-    if (!ALLOWED_BOOKING_SERVICE_CATEGORIES.includes(service.category)) {
-      throw new BadRequestException(
-        `Dịch vụ "${service.name}" (category: ${service.category}) không thể thêm vào đơn. Chỉ chấp nhận các dịch vụ thuộc nhóm: ${ALLOWED_BOOKING_SERVICE_CATEGORIES.join(', ')}`,
+      await acquireBookingAdvisoryLock(
+        tx,
+        BookingLockNamespace.BOOKING,
+        createDto.bookingId,
       );
-    }
 
-    // 2c. Không thêm dịch vụ vào đơn đã kết thúc
-    if (
-      booking.status === BookingStatus.COMPLETED ||
-      booking.status === BookingStatus.CANCELLED ||
-      booking.status === BookingStatus.NO_SHOW
-    ) {
-      throw new BadRequestException(
-        'Không thể thêm dịch vụ vào đơn đặt lịch đã kết thúc',
-      );
-    }
-
-    // 2d. Không thêm trùng dịch vụ đã có trong đơn
-    const duplicated = await this.prisma.bookingService.findFirst({
-      where: {
-        bookingId: createDto.bookingId,
-        serviceId: createDto.serviceId,
-      },
-    });
-
-    if (duplicated) {
-      throw new BadRequestException(
-        `Dịch vụ "${service.name}" đã có trong đơn đặt lịch này`,
-      );
-    }
-
-    // 3. Nếu có chỉ định nhân viên thực hiện, kiểm tra nhân viên tồn tại
-    // (phải đúng role STAFF, giống ràng buộc ở PATCH)
-    if (createDto.staffId) {
-      const staff = await this.prisma.user.findFirst({
+      // 1. Kiểm tra đơn đặt lịch tồn tại và chưa bị soft-delete
+      const booking = await tx.booking.findFirst({
         where: {
-          id: createDto.staffId,
+          id: createDto.bookingId,
           isDelete: false,
-          role: Role.STAFF,
+        },
+        include: {
+          bookingServices: {
+            include: {
+              service: true,
+            },
+          },
         },
       });
 
-      if (!staff) {
+      if (!booking) {
         throw new NotFoundException(
-          `Không tìm thấy nhân viên với ID: ${createDto.staffId}`,
+          `Không tìm thấy đơn đặt lịch với ID: ${createDto.bookingId}`,
         );
       }
 
+      // 2. Kiểm tra dịch vụ tồn tại
+      const service = await tx.service.findFirst({
+        where: {
+          id: createDto.serviceId,
+          isDelete: false,
+        },
+      });
+
+      if (!service) {
+        throw new NotFoundException(
+          `Không tìm thấy dịch vụ với ID: ${createDto.serviceId}`,
+        );
+      }
+
+      // 2b. Không cho thêm tay hai bước hệ thống CHECK_IN / CHECK_OUT
+      // (chúng được tạo tự động khi đặt lịch, thêm nữa sẽ sinh bước trùng)
+      if (!ALLOWED_BOOKING_SERVICE_CATEGORIES.includes(service.category)) {
+        throw new BadRequestException(
+          `Dịch vụ "${service.name}" (category: ${service.category}) không thể thêm vào đơn. Chỉ chấp nhận các dịch vụ thuộc nhóm: ${ALLOWED_BOOKING_SERVICE_CATEGORIES.join(', ')}`,
+        );
+      }
+
+      // 2c. Không thêm dịch vụ vào đơn đã kết thúc
+      if (
+        booking.status === BookingStatus.COMPLETED ||
+        booking.status === BookingStatus.CANCELLED ||
+        booking.status === BookingStatus.NO_SHOW
+      ) {
+        throw new BadRequestException(
+          'Không thể thêm dịch vụ vào đơn đặt lịch đã kết thúc',
+        );
+      }
+
+      // 2d. Không thêm trùng dịch vụ đã có trong đơn
+      const duplicated = await tx.bookingService.findFirst({
+        where: {
+          bookingId: createDto.bookingId,
+          serviceId: createDto.serviceId,
+        },
+      });
+
+      if (duplicated) {
+        throw new BadRequestException(
+          `Dịch vụ "${service.name}" đã có trong đơn đặt lịch này`,
+        );
+      }
+
+      // Đơn chưa có expectedCheckOutDate (GROOMING) sẽ tăng thời lượng khi thêm dịch vụ
+      const durationExtends = !booking.expectedCheckOutDate;
+      const existingStaffIds = durationExtends
+        ? booking.bookingServices
+            .map((bs) => bs.staffId)
+            .filter((staffId): staffId is number => staffId !== null)
+        : [];
+      const staffIdsToLock = Array.from(
+        new Set([
+          ...existingStaffIds,
+          ...(createDto.staffId ? [createDto.staffId] : []),
+        ]),
+      );
+
+      if (staffIdsToLock.length > 0) {
+        await acquireBookingAdvisoryLocks(
+          tx,
+          BookingLockNamespace.STAFF,
+          staffIdsToLock,
+        );
+      }
+
+      // 3. Nếu có chỉ định nhân viên thực hiện, kiểm tra nhân viên tồn tại
+      // (phải đúng role STAFF, giống ràng buộc ở PATCH)
+      if (createDto.staffId) {
+        const staff = await tx.user.findFirst({
+          where: {
+            id: createDto.staffId,
+            isDelete: false,
+            role: Role.STAFF,
+          },
+        });
+
+        if (!staff) {
+          throw new NotFoundException(
+            `Không tìm thấy nhân viên với ID: ${createDto.staffId}`,
+          );
+        }
+      }
+
       // Dịch vụ mới làm đơn GROOMING dài thêm, nên cộng thời lượng của nó vào khoảng xét
-      const range = await this.getBookingRange(
-        createDto.bookingId,
-        service.durationMinutes ?? 0,
-      );
-      await this.assertStaffAvailable(
-        createDto.staffId,
-        range,
-        createDto.bookingId,
-      );
-    }
+      const range = getBookingTimeRange(booking, service.durationMinutes ?? 0);
+      if (range) {
+        if (durationExtends) {
+          await assertNoPetConflict(tx, booking.petId, range, booking.id);
+        }
 
-    // 4. Giá dịch vụ luôn lấy trực tiếp từ giá gốc (basePrice) của dịch vụ
-    const price = service.basePrice;
+        for (const staffId of staffIdsToLock) {
+          await assertStaffAvailable(tx, staffId, range, booking.id);
+        }
+      }
 
+      // 4. Giá dịch vụ luôn lấy trực tiếp từ giá gốc (basePrice) của dịch vụ
+      const price = service.basePrice;
 
-    // 5. Tạo mới bản ghi BookingService
-    const created = await this.prisma.bookingService.create({
-      data: {
-        bookingId: createDto.bookingId,
-        serviceId: createDto.serviceId,
-        staffId: createDto.staffId ?? null,
-        price,
-      },
-      include: {
-        service: true,
-        staff: {
-          select: {
-            id: true,
-            fullName: true,
-            email: true,
+      // 5. Tạo mới bản ghi BookingService
+      return tx.bookingService.create({
+        data: {
+          bookingId: createDto.bookingId,
+          serviceId: createDto.serviceId,
+          staffId: createDto.staffId ?? null,
+          price,
+        },
+        include: {
+          service: true,
+          staff: {
+            select: {
+              id: true,
+              fullName: true,
+              email: true,
+            },
           },
         },
-      },
+      });
     });
 
     return this.formatItemImages(created);
@@ -282,169 +262,211 @@ export class BookingServicesService {
     currentUserRole: Role,
     file?: Express.Multer.File,
   ) {
-    // 1. Tìm bản ghi BookingService
-    const existing = await this.prisma.bookingService.findUnique({
+    const initial = await this.prisma.bookingService.findUnique({
       where: { id },
-      include: {
-        service: true,
-        booking: true,
-      },
+      select: { id: true, bookingId: true },
     });
 
-    if (!existing) {
+    if (!initial) {
       throw new NotFoundException(
         `Không tìm thấy dịch vụ đơn đặt lịch với ID: ${id}`,
       );
     }
 
-    /**
-     * Nhân viên chỉ được sửa bước của chính mình.
-     *
-     * Bước chưa gán ai (`staffId === null`) thì vẫn cho sửa: hai bước hệ thống
-     * CHECK_IN / CHECK_OUT không bao giờ được phân công, và nếu admin quên gán một
-     * bước thường thì chặn hết sẽ làm đơn tắc không ai làm được.
-     *
-     * ADMIN không bị giới hạn này.
-     */
-    if (
-      currentUserRole === Role.STAFF &&
-      existing.staffId !== null &&
-      existing.staffId !== currentUserId
-    ) {
-      const owner = await this.prisma.user.findUnique({
-        where: { id: existing.staffId },
-        select: { fullName: true },
-      });
+    let oldImageToDelete: string | null = null;
 
-      throw new ForbiddenException(
-        `Bước "${existing.service.name}" do ${owner?.fullName ?? 'nhân viên khác'} phụ trách. ` +
-          'Bạn chỉ có thể cập nhật bước được phân công cho mình.',
+    const updated = await this.prisma.$transaction(async (tx) => {
+      await acquireBookingAdvisoryLock(
+        tx,
+        BookingLockNamespace.BOOKING,
+        initial.bookingId,
       );
-    }
 
-    const updateData: Record<string, any> = {};
-
-    // 2. Xử lý thời gian thực tế
-    if (updateDto.actualStartTime !== undefined) {
-      updateData.actualStartTime = updateDto.actualStartTime
-        ? new Date(updateDto.actualStartTime)
-        : null;
-    }
-
-    if (updateDto.actualEndTime !== undefined) {
-      updateData.actualEndTime = updateDto.actualEndTime
-        ? new Date(updateDto.actualEndTime)
-        : null;
-    }
-
-    const effectiveStartTime =
-      updateData.actualStartTime !== undefined
-        ? updateData.actualStartTime
-        : existing.actualStartTime;
-    const effectiveEndTime =
-      updateData.actualEndTime !== undefined
-        ? updateData.actualEndTime
-        : existing.actualEndTime;
-
-    if (effectiveStartTime && effectiveEndTime) {
-      if (new Date(effectiveEndTime) < new Date(effectiveStartTime)) {
-        throw new BadRequestException(
-          'Thời gian hoàn thành thực tế phải sau thời gian bắt đầu thực tế',
-        );
-      }
-    }
-
-    // 3. Xử lý phân công nhân viên (staffId)
-    if (updateDto.staffId !== undefined) {
-      const staff = await this.prisma.user.findFirst({
-        where: {
-          id: updateDto.staffId,
-          isDelete: false,
-          role: 'STAFF',
-        },
-      });
-
-      if (!staff) {
-        throw new NotFoundException(
-          `Không tìm thấy nhân viên với ID: ${updateDto.staffId}`,
-        );
-      }
-
-      // Chỉ kiểm tra khi thực sự đổi sang người khác — gán lại đúng người đang
-      // phụ trách thì không có gì phải xét.
-      if (updateDto.staffId !== existing.staffId) {
-        const range = await this.getBookingRange(existing.bookingId);
-        await this.assertStaffAvailable(
+      if (updateDto.staffId !== undefined) {
+        await acquireBookingAdvisoryLock(
+          tx,
+          BookingLockNamespace.STAFF,
           updateDto.staffId,
-          range,
-          existing.bookingId,
         );
       }
 
-      updateData.staffId = updateDto.staffId;
-    }
-
-    // 4. Xử lý trạng thái dịch vụ (ServiceItemStatus)
-    if (updateDto.status !== undefined) {
-      updateData.status = updateDto.status;
-    }
-
-    // 4. Xử lý giá dịch vụ (price)
-    if (updateDto.price !== undefined) {
-      updateData.price = Number(updateDto.price);
-    }
-
-    // 5. Xử lý ghi chú chăm sóc (notes)
-    if (updateDto.notes !== undefined) {
-      const trimmedNotes =
-        typeof updateDto.notes === 'string' ? updateDto.notes.trim() : '';
-      updateData.notes = trimmedNotes === '' ? null : trimmedNotes;
-    }
-
-    // 6. Xử lý hình ảnh (imageUrl) — cập nhật từng phần (partial update):
-    // - Có file upload            -> lưu file mới, xóa file cũ.
-    // - Không gửi trường imageUrl -> GIỮ NGUYÊN ảnh cũ.
-    // - Gửi imageUrl là chuỗi rỗng / null -> xóa ảnh cũ và set null.
-    // - Gửi imageUrl là chuỗi không rỗng  -> lưu URL đó (xóa file cũ nếu khác).
-    if (file) {
-      if (existing.imageUrl) {
-        this.deleteOldImageFile(existing.imageUrl);
-      }
-      updateData.imageUrl = `files/bookingServices/${file.filename}`;
-    } else if (updateDto.imageUrl !== undefined) {
-      const trimmedUrl =
-        typeof updateDto.imageUrl === 'string' ? updateDto.imageUrl.trim() : '';
-
-      if (trimmedUrl === '') {
-        // Client chủ động yêu cầu gỡ ảnh
-        if (existing.imageUrl) {
-          this.deleteOldImageFile(existing.imageUrl);
-        }
-        updateData.imageUrl = null;
-      } else if (!this.isSameStoredImage(existing.imageUrl, trimmedUrl)) {
-        if (existing.imageUrl) {
-          this.deleteOldImageFile(existing.imageUrl);
-        }
-        updateData.imageUrl = trimmedUrl;
-      }
-      // Nếu client gửi lại đúng ảnh hiện tại (kể cả dạng URL công khai) -> không đổi gì.
-    }
-
-    // 7. Thực hiện cập nhật trong database
-    const updated = await this.prisma.bookingService.update({
-      where: { id },
-      data: updateData,
-      include: {
-        service: true,
-        staff: {
-          select: {
-            id: true,
-            fullName: true,
-            email: true,
+      // 1. Tìm bản ghi BookingService
+      const existing = await tx.bookingService.findUnique({
+        where: { id },
+        include: {
+          service: true,
+          booking: {
+            include: {
+              bookingServices: {
+                include: {
+                  service: true,
+                },
+              },
+            },
           },
         },
-      },
+      });
+
+      if (!existing) {
+        throw new NotFoundException(
+          `Không tìm thấy dịch vụ đơn đặt lịch với ID: ${id}`,
+        );
+      }
+
+      /**
+       * Nhân viên chỉ được sửa bước của chính mình.
+       *
+       * Bước chưa gán ai (`staffId === null`) thì vẫn cho sửa: hai bước hệ thống
+       * CHECK_IN / CHECK_OUT không bao giờ được phân công, và nếu admin quên gán một
+       * bước thường thì chặn hết sẽ làm đơn tắc không ai làm được.
+       *
+       * ADMIN không bị giới hạn này.
+       */
+      if (
+        currentUserRole === Role.STAFF &&
+        existing.staffId !== null &&
+        existing.staffId !== currentUserId
+      ) {
+        const owner = await tx.user.findUnique({
+          where: { id: existing.staffId },
+          select: { fullName: true },
+        });
+
+        throw new ForbiddenException(
+          `Bước "${existing.service.name}" do ${owner?.fullName ?? 'nhân viên khác'} phụ trách. ` +
+            'Bạn chỉ có thể cập nhật bước được phân công cho mình.',
+        );
+      }
+
+      const updateData: Record<string, any> = {};
+
+      // 2. Xử lý thời gian thực tế
+      if (updateDto.actualStartTime !== undefined) {
+        updateData.actualStartTime = updateDto.actualStartTime
+          ? new Date(updateDto.actualStartTime)
+          : null;
+      }
+
+      if (updateDto.actualEndTime !== undefined) {
+        updateData.actualEndTime = updateDto.actualEndTime
+          ? new Date(updateDto.actualEndTime)
+          : null;
+      }
+
+      const effectiveStartTime =
+        updateData.actualStartTime !== undefined
+          ? updateData.actualStartTime
+          : existing.actualStartTime;
+      const effectiveEndTime =
+        updateData.actualEndTime !== undefined
+          ? updateData.actualEndTime
+          : existing.actualEndTime;
+
+      if (effectiveStartTime && effectiveEndTime) {
+        if (new Date(effectiveEndTime) < new Date(effectiveStartTime)) {
+          throw new BadRequestException(
+            'Thời gian hoàn thành thực tế phải sau thời gian bắt đầu thực tế',
+          );
+        }
+      }
+
+      // 3. Xử lý phân công nhân viên (staffId)
+      if (updateDto.staffId !== undefined) {
+        const staff = await tx.user.findFirst({
+          where: {
+            id: updateDto.staffId,
+            isDelete: false,
+            role: Role.STAFF,
+          },
+        });
+
+        if (!staff) {
+          throw new NotFoundException(
+            `Không tìm thấy nhân viên với ID: ${updateDto.staffId}`,
+          );
+        }
+
+        // Chỉ kiểm tra khi thực sự đổi sang người khác — gán lại đúng người đang
+        // phụ trách thì không có gì phải xét.
+        if (updateDto.staffId !== existing.staffId) {
+          const range = getBookingTimeRange(existing.booking);
+          await assertStaffAvailable(
+            tx,
+            updateDto.staffId,
+            range,
+            existing.bookingId,
+          );
+        }
+
+        updateData.staffId = updateDto.staffId;
+      }
+
+      // 4. Xử lý trạng thái dịch vụ (ServiceItemStatus)
+      if (updateDto.status !== undefined) {
+        updateData.status = updateDto.status;
+      }
+
+      // 4. Xử lý giá dịch vụ (price)
+      if (updateDto.price !== undefined) {
+        updateData.price = Number(updateDto.price);
+      }
+
+      // 5. Xử lý ghi chú chăm sóc (notes)
+      if (updateDto.notes !== undefined) {
+        const trimmedNotes =
+          typeof updateDto.notes === 'string' ? updateDto.notes.trim() : '';
+        updateData.notes = trimmedNotes === '' ? null : trimmedNotes;
+      }
+
+      // 6. Xử lý hình ảnh (imageUrl) — cập nhật từng phần (partial update):
+      // - Có file upload            -> lưu file mới, xóa file cũ.
+      // - Không gửi trường imageUrl -> GIỮ NGUYÊN ảnh cũ.
+      // - Gửi imageUrl là chuỗi rỗng / null -> xóa ảnh cũ và set null.
+      // - Gửi imageUrl là chuỗi không rỗng  -> lưu URL đó (xóa file cũ nếu khác).
+      if (file) {
+        if (existing.imageUrl) {
+          oldImageToDelete = existing.imageUrl;
+        }
+        updateData.imageUrl = `files/bookingServices/${file.filename}`;
+      } else if (updateDto.imageUrl !== undefined) {
+        const trimmedUrl =
+          typeof updateDto.imageUrl === 'string' ? updateDto.imageUrl.trim() : '';
+
+        if (trimmedUrl === '') {
+          // Client chủ động yêu cầu gỡ ảnh
+          if (existing.imageUrl) {
+            oldImageToDelete = existing.imageUrl;
+          }
+          updateData.imageUrl = null;
+        } else if (!this.isSameStoredImage(existing.imageUrl, trimmedUrl)) {
+          if (existing.imageUrl) {
+            oldImageToDelete = existing.imageUrl;
+          }
+          updateData.imageUrl = trimmedUrl;
+        }
+        // Nếu client gửi lại đúng ảnh hiện tại (kể cả dạng URL công khai) -> không đổi gì.
+      }
+
+      // 7. Thực hiện cập nhật trong database
+      return tx.bookingService.update({
+        where: { id },
+        data: updateData,
+        include: {
+          service: true,
+          staff: {
+            select: {
+              id: true,
+              fullName: true,
+              email: true,
+            },
+          },
+        },
+      });
     });
+
+    if (oldImageToDelete) {
+      this.deleteOldImageFile(oldImageToDelete);
+    }
 
     return this.formatItemImages(updated);
   }

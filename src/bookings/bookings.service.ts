@@ -33,10 +33,12 @@ import {
   parseBusinessRangeBoundary,
 } from '../common/utils/business-time.util';
 import {
-  conflictSearchWindow,
+  BookingLockNamespace,
+  acquireBookingAdvisoryLock,
+  acquireBookingAdvisoryLocks,
+  assertNoPetConflict,
+  assertStaffAvailable,
   getBookingTimeRange,
-  rangesOverlap,
-  TimeRange,
 } from './utils/booking-time.util';
 
 export const ALLOWED_BOOKING_SERVICE_CATEGORIES: ServiceCategory[] = [
@@ -354,28 +356,41 @@ export class BookingsService {
       checkOutService,
     ];
 
-    // 6. Chống trùng lịch (spec mục 11, BR-01).
-    // Phải đặt ở đây vì cần `allServicesToCreate` mới tính được thời lượng đơn.
-    if (createBookingDto.expectedCheckInDate) {
-      const checkInDate = new Date(createBookingDto.expectedCheckInDate);
+    // 6. Thực thi Transaction tạo Booking và các BookingService
+    // Khóa slot + petId + kiểm tra sức chứa & trùng lịch bên trong transaction để tránh TOCTOU.
+    const checkInDate = createBookingDto.expectedCheckInDate
+      ? new Date(createBookingDto.expectedCheckInDate)
+      : null;
 
-      await this.assertSlotAvailable(checkInDate, createBookingDto.bookingType);
-
-      const newRange = getBookingTimeRange({
-        expectedCheckInDate: checkInDate,
-        expectedCheckOutDate: createBookingDto.expectedCheckOutDate
-          ? new Date(createBookingDto.expectedCheckOutDate)
-          : null,
-        bookingServices: allServicesToCreate.map((sv) => ({ service: sv })),
-      });
-
-      if (newRange) {
-        await this.assertNoPetConflict(createBookingDto.petId, newRange);
-      }
-    }
-
-    // 7. Thực thi Transaction tạo Booking và các BookingService
     const result = await this.prisma.$transaction(async (tx) => {
+      if (checkInDate) {
+        const slotLockKey = `${businessDateString(checkInDate)}:${businessTimeKey(checkInDate)}`;
+        await acquireBookingAdvisoryLock(
+          tx,
+          BookingLockNamespace.SLOT,
+          slotLockKey,
+        );
+        await acquireBookingAdvisoryLock(
+          tx,
+          BookingLockNamespace.PET,
+          createBookingDto.petId,
+        );
+
+        await this.assertSlotAvailable(checkInDate, undefined, tx);
+
+        const newRange = getBookingTimeRange({
+          expectedCheckInDate: checkInDate,
+          expectedCheckOutDate: createBookingDto.expectedCheckOutDate
+            ? new Date(createBookingDto.expectedCheckOutDate)
+            : null,
+          bookingServices: allServicesToCreate.map((sv) => ({ service: sv })),
+        });
+
+        if (newRange) {
+          await assertNoPetConflict(tx, createBookingDto.petId, newRange);
+        }
+      }
+
       const booking = await tx.booking.create({
         data: {
           userId: targetUserId,
@@ -528,16 +543,16 @@ export class BookingsService {
    */
   private async assertSlotAvailable(
     checkInDate: Date,
-    bookingType: BookingType,
     excludeBookingId?: number,
+    db: Pick<Prisma.TransactionClient, 'booking' | 'user'> = this.prisma,
   ) {
     const slotKey = businessTimeKey(checkInDate);
     const availability = await this.computeSlotAvailability(
       {
         date: businessDateString(checkInDate),
-        bookingType,
       },
       excludeBookingId,
+      db,
     );
 
     const slot = availability.slots.find((s) => s.time === slotKey);
@@ -557,57 +572,16 @@ export class BookingsService {
   }
 
   /**
-   * Spec mục 11 — Không để một thú cưng có 2 lịch hẹn trùng khung giờ.
-   * Một con thú cưng không thể vừa ở ca này vừa ở ca khác, và sẽ sinh 2 hóa đơn
-   * cho cùng một lần đến cửa hàng.
-   */
-  private async assertNoPetConflict(
-    petId: number,
-    range: TimeRange,
-    excludeBookingId?: number,
-  ) {
-    const window = conflictSearchWindow(range);
-
-    const candidates = await this.prisma.booking.findMany({
-      where: {
-        petId,
-        isDelete: false,
-        status: {
-          notIn: [
-            BookingStatus.COMPLETED,
-            BookingStatus.CANCELLED,
-            BookingStatus.NO_SHOW,
-          ],
-        },
-        expectedCheckInDate: window,
-        ...(excludeBookingId ? { id: { not: excludeBookingId } } : {}),
-      },
-      include: {
-        bookingServices: { include: { service: true } },
-      },
-    });
-
-    const clash = candidates.find((other) => {
-      const otherRange = getBookingTimeRange(other);
-      return otherRange ? rangesOverlap(range, otherRange) : false;
-    });
-
-    if (clash) {
-      throw new BadRequestException(
-        `Thú cưng này đã có lịch hẹn trùng khung giờ (đơn #${clash.id}). ` +
-          `Nếu muốn làm thêm dịch vụ, hãy thêm vào đơn đang có thay vì tạo đơn mới.`,
-      );
-    }
-  }
-
-  /**
    * Xác thực danh sách dịch vụ do khách chọn và trả về theo đúng thứ tự đã chọn.
    * Dùng chung cho create() và update().
    */
-  private async resolveUserServices(serviceIds: number[]) {
+  private async resolveUserServices(
+    serviceIds: number[],
+    db: Pick<Prisma.TransactionClient, 'service'> = this.prisma,
+  ) {
     const uniqueServiceIds = Array.from(new Set(serviceIds));
 
-    const foundServices = await this.prisma.service.findMany({
+    const foundServices = await db.service.findMany({
       where: { id: { in: uniqueServiceIds }, isDelete: false },
     });
 
@@ -647,125 +621,176 @@ export class BookingsService {
     currentUserId: number,
     currentUserRole: Role,
   ) {
-    const booking = await this.prisma.booking.findFirst({
+    const initialBooking = await this.prisma.booking.findFirst({
       where: { id, isDelete: false },
-      include: {
-        bookingServices: { include: { service: true } },
-      },
+      select: { id: true, petId: true },
     });
 
-    if (!booking) {
+    if (!initialBooking) {
       throw new NotFoundException(`Không tìm thấy đơn đặt lịch với ID: ${id}`);
     }
 
-    // 1. Phân quyền + trạng thái cho phép sửa
-    if (currentUserRole === Role.OWNER) {
-      if (booking.userId !== currentUserId) {
-        throw new ForbiddenException(
-          'Bạn không có quyền sửa đơn đặt lịch này',
-        );
-      }
-      if (booking.status !== BookingStatus.PENDING) {
-        throw new ForbiddenException(
-          `Chỉ có thể sửa đơn khi đang ở trạng thái "${BOOKING_STATUS_LABELS[BookingStatus.PENDING]}". Vui lòng liên hệ cửa hàng để được hỗ trợ.`,
-        );
-      }
-    } else if (
-      booking.status !== BookingStatus.PENDING &&
-      booking.status !== BookingStatus.CONFIRMED
-    ) {
-      throw new BadRequestException(
-        `Không thể sửa đơn đã ở trạng thái "${BOOKING_STATUS_LABELS[booking.status]}"`,
-      );
-    }
-
-    // 2. Ngày giờ: hợp nhất giá trị mới với giá trị đang có rồi mới validate
-    const nextCheckIn =
-      updateBookingDto.expectedCheckInDate !== undefined
-        ? new Date(updateBookingDto.expectedCheckInDate)
-        : booking.expectedCheckInDate;
-    const nextCheckOut =
-      updateBookingDto.expectedCheckOutDate !== undefined
-        ? new Date(updateBookingDto.expectedCheckOutDate)
-        : booking.expectedCheckOutDate;
-
-    if (nextCheckIn && nextCheckOut && nextCheckOut < nextCheckIn) {
-      throw new BadRequestException(
-        'Thời gian check-out dự kiến phải sau thời gian check-in dự kiến',
-      );
-    }
-
-    if (booking.bookingType === BookingType.BOARDING) {
-      if (!nextCheckIn || !nextCheckOut) {
-        throw new BadRequestException(
-          'Đơn lưu trú bắt buộc phải có cả ngày giờ nhận và ngày giờ trả thú cưng',
-        );
-      }
-    }
-
-    // 2b. Chống trùng lịch khi đổi lịch hẹn hoặc đổi dịch vụ (đổi dịch vụ làm thay đổi
-    // thời lượng của đơn GROOMING, nên cũng phải xét lại).
+    const wantsServiceChange = Array.isArray(updateBookingDto.serviceIds);
     const timingChanged =
       updateBookingDto.expectedCheckInDate !== undefined ||
       updateBookingDto.expectedCheckOutDate !== undefined ||
-      Array.isArray(updateBookingDto.serviceIds);
-
-    // 3. Dịch vụ: nếu truyền serviceIds thì thay toàn bộ phần khách chọn
-    const wantsServiceChange = Array.isArray(updateBookingDto.serviceIds);
-
-    if (
-      wantsServiceChange &&
-      booking.bookingType === BookingType.GROOMING &&
-      updateBookingDto.serviceIds!.length === 0
-    ) {
-      throw new BadRequestException(
-        'Lịch hẹn Grooming bắt buộc phải chọn ít nhất 1 dịch vụ chăm sóc',
-      );
-    }
-
-    const newServices = wantsServiceChange
-      ? await this.resolveUserServices(updateBookingDto.serviceIds!)
-      : [];
+      wantsServiceChange;
 
     const systemCategories: ServiceCategory[] = [
       ServiceCategory.CHECK_IN,
       ServiceCategory.CHECK_OUT,
     ];
 
-    if (timingChanged && nextCheckIn) {
-      // Chỉ kiểm tra lại khung giờ khi giờ nhận thực sự đổi — đổi riêng dịch vụ
-      // thì vẫn giữ chỗ cũ của mình, không cần tranh slot lần nữa.
-      const checkInChanged =
-        updateBookingDto.expectedCheckInDate !== undefined &&
-        nextCheckIn.getTime() !== booking.expectedCheckInDate?.getTime();
-
-      if (checkInChanged) {
-        await this.assertSlotAvailable(nextCheckIn, booking.bookingType, id);
+    await this.prisma.$transaction(async (tx) => {
+      // Khóa theo thứ tự cố định: SLOT -> PET -> BOOKING -> STAFF
+      if (updateBookingDto.expectedCheckInDate !== undefined) {
+        const requestedCheckIn = new Date(updateBookingDto.expectedCheckInDate);
+        const slotLockKey = `${businessDateString(requestedCheckIn)}:${businessTimeKey(requestedCheckIn)}`;
+        await acquireBookingAdvisoryLock(
+          tx,
+          BookingLockNamespace.SLOT,
+          slotLockKey,
+        );
       }
 
-      // Thời lượng mới = các bước hệ thống đang có + danh sách dịch vụ sau khi sửa
+      if (timingChanged) {
+        await acquireBookingAdvisoryLock(
+          tx,
+          BookingLockNamespace.PET,
+          initialBooking.petId,
+        );
+      }
+
+      await acquireBookingAdvisoryLock(tx, BookingLockNamespace.BOOKING, id);
+
+      const booking = await tx.booking.findFirst({
+        where: { id, isDelete: false },
+        include: {
+          bookingServices: { include: { service: true } },
+        },
+      });
+
+      if (!booking) {
+        throw new NotFoundException(`Không tìm thấy đơn đặt lịch với ID: ${id}`);
+      }
+
+      // 1. Phân quyền + trạng thái cho phép sửa
+      if (currentUserRole === Role.OWNER) {
+        if (booking.userId !== currentUserId) {
+          throw new ForbiddenException(
+            'Bạn không có quyền sửa đơn đặt lịch này',
+          );
+        }
+        if (booking.status !== BookingStatus.PENDING) {
+          throw new ForbiddenException(
+            `Chỉ có thể sửa đơn khi đang ở trạng thái "${BOOKING_STATUS_LABELS[BookingStatus.PENDING]}". Vui lòng liên hệ cửa hàng để được hỗ trợ.`,
+          );
+        }
+      } else if (
+        booking.status !== BookingStatus.PENDING &&
+        booking.status !== BookingStatus.CONFIRMED
+      ) {
+        throw new BadRequestException(
+          `Không thể sửa đơn đã ở trạng thái "${BOOKING_STATUS_LABELS[booking.status]}"`,
+        );
+      }
+
+      // 2. Ngày giờ: hợp nhất giá trị mới với giá trị đang có rồi mới validate
+      const nextCheckIn =
+        updateBookingDto.expectedCheckInDate !== undefined
+          ? new Date(updateBookingDto.expectedCheckInDate)
+          : booking.expectedCheckInDate;
+      const nextCheckOut =
+        updateBookingDto.expectedCheckOutDate !== undefined
+          ? new Date(updateBookingDto.expectedCheckOutDate)
+          : booking.expectedCheckOutDate;
+
+      if (nextCheckIn && nextCheckOut && nextCheckOut < nextCheckIn) {
+        throw new BadRequestException(
+          'Thời gian check-out dự kiến phải sau thời gian check-in dự kiến',
+        );
+      }
+
+      if (booking.bookingType === BookingType.BOARDING) {
+        if (!nextCheckIn || !nextCheckOut) {
+          throw new BadRequestException(
+            'Đơn lưu trú bắt buộc phải có cả ngày giờ nhận và ngày giờ trả thú cưng',
+          );
+        }
+      }
+
+      // 3. Dịch vụ: nếu truyền serviceIds thì thay toàn bộ phần khách chọn
+      if (
+        wantsServiceChange &&
+        booking.bookingType === BookingType.GROOMING &&
+        updateBookingDto.serviceIds!.length === 0
+      ) {
+        throw new BadRequestException(
+          'Lịch hẹn Grooming bắt buộc phải chọn ít nhất 1 dịch vụ chăm sóc',
+        );
+      }
+
+      const newServices = wantsServiceChange
+        ? await this.resolveUserServices(updateBookingDto.serviceIds!, tx)
+        : [];
+
       const systemSteps = booking.bookingServices.filter((bs) =>
         systemCategories.includes(bs.service.category),
       );
-      const effectiveServices = wantsServiceChange
-        ? [
-            ...systemSteps.map((bs) => ({ service: bs.service })),
-            ...newServices.map((sv) => ({ service: sv })),
-          ]
-        : booking.bookingServices.map((bs) => ({ service: bs.service }));
+      const remainingStepsForStaff = wantsServiceChange
+        ? systemSteps
+        : booking.bookingServices;
+      const assignedStaffIds = Array.from(
+        new Set(
+          remainingStepsForStaff
+            .map((bs) => bs.staffId)
+            .filter((staffId): staffId is number => staffId !== null),
+        ),
+      );
 
-      const nextRange = getBookingTimeRange({
-        expectedCheckInDate: nextCheckIn,
-        expectedCheckOutDate: nextCheckOut,
-        bookingServices: effectiveServices,
-      });
+      // 4. Chống trùng lịch khi đổi lịch hẹn hoặc đổi dịch vụ
+      if (timingChanged && nextCheckIn) {
+        if (assignedStaffIds.length > 0) {
+          await acquireBookingAdvisoryLocks(
+            tx,
+            BookingLockNamespace.STAFF,
+            assignedStaffIds,
+          );
+        }
 
-      if (nextRange) {
-        await this.assertNoPetConflict(booking.petId, nextRange, id);
+        // Chỉ kiểm tra lại khung giờ khi giờ nhận thực sự đổi — đổi riêng dịch vụ
+        // thì vẫn giữ chỗ cũ của mình, không cần tranh slot lần nữa.
+        const checkInChanged =
+          updateBookingDto.expectedCheckInDate !== undefined &&
+          nextCheckIn.getTime() !== booking.expectedCheckInDate?.getTime();
+
+        if (checkInChanged) {
+          await this.assertSlotAvailable(nextCheckIn, id, tx);
+        }
+
+        // Thời lượng mới = các bước hệ thống đang có + danh sách dịch vụ sau khi sửa
+        const effectiveServices = wantsServiceChange
+          ? [
+              ...systemSteps.map((bs) => ({ service: bs.service })),
+              ...newServices.map((sv) => ({ service: sv })),
+            ]
+          : booking.bookingServices.map((bs) => ({ service: bs.service }));
+
+        const nextRange = getBookingTimeRange({
+          expectedCheckInDate: nextCheckIn,
+          expectedCheckOutDate: nextCheckOut,
+          bookingServices: effectiveServices,
+        });
+
+        if (nextRange) {
+          await assertNoPetConflict(tx, booking.petId, nextRange, id);
+
+          for (const staffId of assignedStaffIds) {
+            await assertStaffAvailable(tx, staffId, nextRange, id);
+          }
+        }
       }
-    }
 
-    await this.prisma.$transaction(async (tx) => {
       if (wantsServiceChange) {
         // Chỉ xóa các bước do khách chọn, giữ lại CHECK_IN / CHECK_OUT
         await tx.bookingService.deleteMany({
@@ -919,46 +944,55 @@ export class BookingsService {
     currentUserId: number,
     currentUserRole: Role,
   ) {
-    const booking = await this.prisma.booking.findFirst({
-      where: {
-        id,
-        isDelete: false,
-      },
-      include: {
-        bookingServices: {
-          include: {
-            service: true,
-          },
-        },
-        bookingBoardingRoom: true,
-      },
-    });
-
-    if (!booking) {
-      throw new NotFoundException(`Không tìm thấy đơn đặt lịch với ID: ${id}`);
-    }
-
     const nextStatus = updateBookingStatusDto.status;
-
-    this.assertStatusTransitionAllowed(
-      booking,
-      nextStatus,
-      currentUserId,
-      currentUserRole,
-    );
-
     const now = new Date();
 
-    const checkInItem = booking.bookingServices.find(
-      (bs) => bs.service.category === ServiceCategory.CHECK_IN,
-    );
-    const checkOutItem = booking.bookingServices.find(
-      (bs) => bs.service.category === ServiceCategory.CHECK_OUT,
-    );
-
-    const bookingData: Prisma.BookingUpdateInput = { status: nextStatus };
-
     await this.prisma.$transaction(async (tx) => {
+      await acquireBookingAdvisoryLock(tx, BookingLockNamespace.BOOKING, id);
+
+      const booking = await tx.booking.findFirst({
+        where: {
+          id,
+          isDelete: false,
+        },
+        include: {
+          bookingServices: {
+            include: {
+              service: true,
+            },
+          },
+          bookingBoardingRoom: true,
+        },
+      });
+
+      if (!booking) {
+        throw new NotFoundException(`Không tìm thấy đơn đặt lịch với ID: ${id}`);
+      }
+
+      if (booking.bookingBoardingRoom) {
+        await acquireBookingAdvisoryLock(
+          tx,
+          BookingLockNamespace.ROOM,
+          booking.bookingBoardingRoom.boardingRoomId,
+        );
+      }
+
+      this.assertStatusTransitionAllowed(
+        booking,
+        nextStatus,
+        currentUserId,
+        currentUserRole,
+      );
+
+      const checkInItem = booking.bookingServices.find(
+        (bs) => bs.service.category === ServiceCategory.CHECK_IN,
+      );
+      const checkOutItem = booking.bookingServices.find(
+        (bs) => bs.service.category === ServiceCategory.CHECK_OUT,
+      );
+
+      const bookingData: Prisma.BookingUpdateInput = { status: nextStatus };
+
       // --- CHECKED_IN: ghi mốc tiếp nhận + khóa phòng ---
       if (nextStatus === BookingStatus.CHECKED_IN) {
         if (checkInItem) {
@@ -1271,8 +1305,9 @@ export class BookingsService {
   private async computeSlotAvailability(
     query: QueryAvailabilityDto,
     excludeBookingId?: number,
+    db: Pick<Prisma.TransactionClient, 'booking' | 'user'> = this.prisma,
   ) {
-    const activeStaffCount = await this.prisma.user.count({
+    const activeStaffCount = await db.user.count({
       where: { role: Role.STAFF, isDelete: false },
     });
     const maxPerSlot = Math.max(activeStaffCount, 1);
@@ -1302,11 +1337,7 @@ export class BookingsService {
       where.id = { not: excludeBookingId };
     }
 
-    if (query.bookingType) {
-      where.bookingType = query.bookingType;
-    }
-
-    const bookings = await this.prisma.booking.findMany({
+    const bookings = await db.booking.findMany({
       where,
       select: {
         expectedCheckInDate: true,
