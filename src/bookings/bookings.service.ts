@@ -991,7 +991,11 @@ export class BookingsService {
               service: true,
             },
           },
-          bookingBoardingRoom: true,
+          bookingBoardingRoom: {
+            include: {
+              boardingRoom: true,
+            },
+          },
         },
       });
 
@@ -1025,6 +1029,15 @@ export class BookingsService {
 
       // --- CHECKED_IN: ghi mốc tiếp nhận + khóa phòng ---
       if (nextStatus === BookingStatus.CHECKED_IN) {
+        if (booking.bookingBoardingRoom) {
+          const room = booking.bookingBoardingRoom.boardingRoom;
+          if (room && (room.isDelete || room.status === RoomStatus.MAINTENANCE)) {
+            throw new BadRequestException(
+              `Phòng lưu trú "${room.name}" đang bảo trì hoặc không khả dụng, không thể nhận phòng.`,
+            );
+          }
+        }
+
         if (checkInItem) {
           await tx.bookingService.update({
             where: { id: checkInItem.id },
@@ -1104,41 +1117,51 @@ export class BookingsService {
    * - ADMIN / STAFF: Xóa được ở bất kỳ trạng thái nào
    */
   async remove(id: number, currentUserId: number, currentUserRole: Role) {
-    const booking = await this.prisma.booking.findFirst({
-      where: {
-        id,
-        isDelete: false,
-      },
-      include: {
-        bookingBoardingRoom: true,
-      },
-    });
-
-    if (!booking) {
-      throw new NotFoundException(`Không tìm thấy đơn đặt lịch với ID: ${id}`);
-    }
-
-    if (currentUserRole === Role.OWNER) {
-      if (booking.userId !== currentUserId) {
-        throw new ForbiddenException(
-          'Bạn không có quyền thao tác trên đơn đặt lịch này',
-        );
-      }
-
-      if (booking.status !== BookingStatus.PENDING) {
-        throw new ForbiddenException(
-          'Chủ nuôi chỉ có thể xóa đơn đặt lịch khi đơn đang ở trạng thái PENDING',
-        );
-      }
-    }
-
-    // Nếu đơn đang giữ phòng thì phải nhả phòng, nếu không phòng sẽ kẹt
-    // OCCUPIED vĩnh viễn: đơn đã isDelete nên không còn chỗ nào trả nó về AVAILABLE.
-    const petWasStaying =
-      booking.status === BookingStatus.CHECKED_IN ||
-      booking.status === BookingStatus.IN_PROGRESS;
-
     await this.prisma.$transaction(async (tx) => {
+      await acquireBookingAdvisoryLock(tx, BookingLockNamespace.BOOKING, id);
+
+      const booking = await tx.booking.findFirst({
+        where: {
+          id,
+          isDelete: false,
+        },
+        include: {
+          bookingBoardingRoom: true,
+        },
+      });
+
+      if (!booking) {
+        throw new NotFoundException(`Không tìm thấy đơn đặt lịch với ID: ${id}`);
+      }
+
+      if (booking.bookingBoardingRoom) {
+        await acquireBookingAdvisoryLock(
+          tx,
+          BookingLockNamespace.ROOM,
+          booking.bookingBoardingRoom.boardingRoomId,
+        );
+      }
+
+      if (currentUserRole === Role.OWNER) {
+        if (booking.userId !== currentUserId) {
+          throw new ForbiddenException(
+            'Bạn không có quyền thao tác trên đơn đặt lịch này',
+          );
+        }
+
+        if (booking.status !== BookingStatus.PENDING) {
+          throw new ForbiddenException(
+            'Chủ nuôi chỉ có thể xóa đơn đặt lịch khi đơn đang ở trạng thái PENDING',
+          );
+        }
+      }
+
+      // Nếu đơn đang giữ phòng thì phải nhả phòng, nếu không phòng sẽ kẹt
+      // OCCUPIED vĩnh viễn: đơn đã isDelete nên không còn chỗ nào trả nó về AVAILABLE.
+      const petWasStaying =
+        booking.status === BookingStatus.CHECKED_IN ||
+        booking.status === BookingStatus.IN_PROGRESS;
+
       await tx.booking.update({
         where: { id },
         data: {

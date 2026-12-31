@@ -10,6 +10,10 @@ import { UpdateBoardingRoomDto } from './dto/update-boarding-room.dto';
 import { QueryBoardingRoomDto } from './dto/query-boarding-room.dto';
 import { BookingStatus, Prisma, RoomStatus } from '@prisma/client';
 import { toPublicImageUrl } from '../common/utils/image-url.util';
+import {
+  BookingLockNamespace,
+  acquireBookingAdvisoryLock,
+} from '../bookings/utils/booking-time.util';
 
 @Injectable()
 export class BoardingRoomsService {
@@ -183,60 +187,89 @@ export class BoardingRoomsService {
     updateDto: UpdateBoardingRoomDto,
     file?: Express.Multer.File,
   ) {
-    // 1. Kiểm tra phòng tồn tại
-    const room = await this.prisma.boardingRoom.findFirst({
-      where: {
-        id,
-        isDelete: false,
-      },
-    });
+    const updatedRoom = await this.prisma.$transaction(async (tx) => {
+      await acquireBookingAdvisoryLock(tx, BookingLockNamespace.ROOM, id);
 
-    if (!room) {
-      throw new NotFoundException(`Không tìm thấy phòng lưu trú với ID: ${id}`);
-    }
+      // 1. Kiểm tra phòng tồn tại
+      const room = await tx.boardingRoom.findFirst({
+        where: {
+          id,
+          isDelete: false,
+        },
+      });
 
-    const updateData: Prisma.BoardingRoomUpdateInput = {};
+      if (!room) {
+        throw new NotFoundException(`Không tìm thấy phòng lưu trú với ID: ${id}`);
+      }
 
-    // 2. Nếu đổi tên, kiểm tra trùng lặp với các phòng khác
-    if (updateDto.name !== undefined) {
-      const trimmedName = updateDto.name.trim();
-      if (trimmedName !== room.name) {
-        const duplicate = await this.prisma.boardingRoom.findFirst({
+      const updateData: Prisma.BoardingRoomUpdateInput = {};
+
+      // 2. Nếu đổi tên, kiểm tra trùng lặp với các phòng khác
+      if (updateDto.name !== undefined) {
+        const trimmedName = updateDto.name.trim();
+        if (trimmedName !== room.name) {
+          const duplicate = await tx.boardingRoom.findFirst({
+            where: {
+              name: trimmedName,
+              isDelete: false,
+              id: { not: id },
+            },
+          });
+
+          if (duplicate) {
+            throw new ConflictException(
+              `Tên phòng "${trimmedName}" đã được sử dụng bởi một phòng khác`,
+            );
+          }
+        }
+        updateData.name = trimmedName;
+      }
+
+      if (updateDto.description !== undefined) {
+        updateData.description = updateDto.description.trim();
+      }
+
+      if (updateDto.pricePerNight !== undefined) {
+        updateData.pricePerNight = updateDto.pricePerNight;
+      }
+
+      // 3. Chặn đổi trạng thái phòng thủ công sang AVAILABLE/MAINTENANCE khi đang có đơn lưu trú
+      if (
+        updateDto.status !== undefined &&
+        updateDto.status !== RoomStatus.OCCUPIED
+      ) {
+        const stayingBooking = await tx.bookingBoardingRoom.findFirst({
           where: {
-            name: trimmedName,
-            isDelete: false,
-            id: { not: id },
+            boardingRoomId: id,
+            booking: {
+              isDelete: false,
+              status: {
+                in: [BookingStatus.CHECKED_IN, BookingStatus.IN_PROGRESS],
+              },
+            },
           },
+          select: { bookingId: true },
         });
 
-        if (duplicate) {
-          throw new ConflictException(
-            `Tên phòng "${trimmedName}" đã được sử dụng bởi một phòng khác`,
+        if (stayingBooking) {
+          throw new BadRequestException(
+            `Không thể đổi trạng thái phòng "${room.name}" vì phòng đang có đơn đặt lịch lưu trú ID: ${stayingBooking.bookingId}`,
           );
         }
+
+        updateData.status = updateDto.status;
+      } else if (updateDto.status !== undefined) {
+        updateData.status = updateDto.status;
       }
-      updateData.name = trimmedName;
-    }
 
-    if (updateDto.description !== undefined) {
-      updateData.description = updateDto.description.trim();
-    }
+      if (file) {
+        updateData.imageUrl = `/files/boardingRooms/${file.filename}`;
+      }
 
-    if (updateDto.pricePerNight !== undefined) {
-      updateData.pricePerNight = updateDto.pricePerNight;
-    }
-
-    if (updateDto.status !== undefined) {
-      updateData.status = updateDto.status;
-    }
-
-    if (file) {
-      updateData.imageUrl = `/files/boardingRooms/${file.filename}`;
-    }
-
-    const updatedRoom = await this.prisma.boardingRoom.update({
-      where: { id },
-      data: updateData,
+      return tx.boardingRoom.update({
+        where: { id },
+        data: updateData,
+      });
     });
 
     return this.formatBoardingRoomImage(updatedRoom);
