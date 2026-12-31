@@ -5,9 +5,16 @@ import {
   IsNotEmpty,
   IsOptional,
   IsString,
+  Matches,
   MinLength,
 } from 'class-validator';
 import { Role } from '@prisma/client';
+import {
+  PASSWORD_MIN_LENGTH,
+  PASSWORD_MIN_LENGTH_MESSAGE,
+  PASSWORD_STRENGTH_MESSAGE,
+  PASSWORD_STRENGTH_REGEX,
+} from '../../common/validators/password-policy';
 
 export class CreateUserDto {
   @ApiProperty({
@@ -19,13 +26,15 @@ export class CreateUserDto {
   email: string;
 
   @ApiProperty({
-    description: 'Mật khẩu khởi tạo (tối thiểu 6 ký tự)',
+    description:
+      'Mật khẩu khởi tạo (tối thiểu 8 ký tự, gồm chữ hoa, chữ thường, số và ký tự đặc biệt)',
     example: 'StaffPassword123@',
-    minLength: 6,
+    minLength: PASSWORD_MIN_LENGTH,
   })
   @IsString({ message: 'Mật khẩu phải là chuỗi ký tự' })
   @IsNotEmpty({ message: 'Mật khẩu không được để trống' })
-  @MinLength(6, { message: 'Mật khẩu phải có tối thiểu 6 ký tự' })
+  @MinLength(PASSWORD_MIN_LENGTH, { message: PASSWORD_MIN_LENGTH_MESSAGE })
+  @Matches(PASSWORD_STRENGTH_REGEX, { message: PASSWORD_STRENGTH_MESSAGE })
   password: string;
 
   @ApiProperty({

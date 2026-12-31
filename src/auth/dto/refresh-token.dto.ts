@@ -1,12 +1,13 @@
-import { ApiProperty } from '@nestjs/swagger';
-import { IsNotEmpty, IsString } from 'class-validator';
+import { ApiPropertyOptional } from '@nestjs/swagger';
+import { IsOptional, IsString } from 'class-validator';
 
 export class RefreshTokenDto {
-  @ApiProperty({
-    description: 'Chuỗi Refresh Token nhận được từ API đăng nhập',
+  @ApiPropertyOptional({
+    description:
+      'Chuỗi Refresh Token (tùy chọn nếu đã gửi qua HttpOnly cookie refreshToken)',
     example: 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9...',
   })
+  @IsOptional()
   @IsString({ message: 'Refresh token phải là chuỗi ký tự' })
-  @IsNotEmpty({ message: 'Refresh token không được để trống' })
-  refreshToken: string;
+  refreshToken?: string;
 }
